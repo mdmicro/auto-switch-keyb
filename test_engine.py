@@ -174,6 +174,111 @@ def main():
     mode_count = rec_replace.events[-1]
     assert mode_count[5] == len("print") + 1, "стираем слово + пробел"
 
+    # 5i. Принудительная транслитерация сохраняет регистр первой буквы.
+    # Словарь/решение работают с lower(), но хоткей перепечатывает слово
+    # через apply_case() и обязан вернуть "Print" -> "Зкште" (и "PRINT" ->
+    # "ЗКШТЕ"), а не строчное зеркало.
+    rec_replace.events.clear()
+    e5i, _ = make_engine(rec_replace, rec_layout)
+    e5i._last_word = "Print"
+    e5i._last_word_tail = " "
+    assert e5i._switch_last_word_layout() is True
+    assert ("Print", "Зкште", None, None, "count", 6, " ") in rec_replace.events, \
+        "заглавная первая буква сохранена"
+    assert e5i._undo_last_fix() is True
+    assert ("Зкште", "Print", None, None, "count", 6, " ") in rec_replace.events, \
+        "откат возвращает исходный регистр"
+
+    rec_replace.events.clear()
+    e5i2, _ = make_engine(rec_replace, rec_layout)
+    e5i2._last_word = "PRINT"
+    e5i2._last_word_tail = " "
+    assert e5i2._switch_last_word_layout() is True
+    assert ("PRINT", "ЗКШТЕ", None, None, "count", 6, " ") in rec_replace.events, \
+        "ALL CAPS -> ALL CAPS"
+
+    rec_replace.events.clear()
+    e5i3, _ = make_engine(rec_replace, rec_layout)
+    e5i3._last_word = "Привет"
+    e5i3._last_word_tail = " "
+    assert e5i3._switch_last_word_layout() is True
+    assert ("Привет", "Ghbdtn", None, None, "count", 7, " ") in rec_replace.events, \
+        "RU->EN тоже сохраняет регистр"
+
+    # 5j. Сам хук НЕ должен терять регистр при накоплении слова: печатаем
+    # "Print " как пользовательские VK_PACKET-символы и смотрим буфер.
+    rec_replace.events.clear()
+    e5j, _ = make_engine(rec_replace, rec_layout)
+    from engine import KBDLLHOOKSTRUCT, WM_KEYDOWN
+
+    e5j.config = {"excluded_apps": set()}
+    e5j._app_cache.clear()
+    e5j._layout_code = lambda: "en"
+    orig_pass = engine.SwitchEngine._pass
+    engine.SwitchEngine._pass = staticmethod(lambda n, m, l: 0)
+    try:
+        for ch in "Print ":
+            kb = KBDLLHOOKSTRUCT()
+            kb.vkCode = 0xE7            # VK_PACKET: символ лежит в scanCode
+            kb.scanCode = ord(ch)
+            kb.flags = 0x10             # INJECTED, но без нашей магии
+            e5j._on_key(0, WM_KEYDOWN, ctypes.pointer(kb))
+    finally:
+        engine.SwitchEngine._pass = orig_pass
+    assert e5j._last_word == "Print", "буфер хука сохранил регистр: %r" % e5j._last_word
+    assert e5j._switch_last_word_layout() is True
+    assert ("Print", "Зкште", None, None, "count", 6, " ") in rec_replace.events, \
+        "хоткей после настоящей печати сохраняет регистр"
+
+    # 5k. Хоткей срабатывает на НЕзаконченном слове (без пробела) и на
+    # части слова — буфер хука приоритетнее последнего законченного слова.
+    rec_replace.events.clear()
+    e5k, _ = make_engine(rec_replace, rec_layout)
+    e5k._last_word = "world"          # старое законченное слово не трогаем
+    e5k._last_word_tail = " "
+    e5k.word = list("Print")
+    e5k._typed_after_word = 5         # пробела ещё нет, слово печатается
+    assert e5k._switch_last_word_layout() is True, "хоткей без пробела"
+    assert ("Print", "Зкште", None, None, "count", 5, "") in rec_replace.events, \
+        "стера набираемое слово, без хвоста"
+    assert e5k.word == list("Зкште"), "буфер продолжает новое слово"
+    assert e5k._typed_after_word == 0
+    # пробел после ручного перевода НЕ должен вызвать автофикс, который
+    # тут же вернул бы "зкште" -> "print"
+    e5k._last_fix = 0
+    assert e5k._finish_word(terminator_char=" ") is None, \
+        "автофикс не откатывает вручную переведённое слово"
+    assert e5k._undo_last_fix() is True
+    assert e5k.word == list("Print"), "откат вернул слово в буфер"
+
+    rec_replace.events.clear()
+    e5k2, _ = make_engine(rec_replace, rec_layout)
+    e5k2.word = list("Pri")           # только часть слова, 3 символа
+    assert e5k2._switch_last_word_layout() is True, "хоткей на части слова"
+    assert ("Pri", "Зкш", None, None, "count", 3, "") in rec_replace.events, \
+        "часть слова транслитируется без пробела"
+
+    # 5l. То же через настоящий хук: печатаем без терминатора и жмём хоткей
+    rec_replace.events.clear()
+    e5l, _ = make_engine(rec_replace, rec_layout)
+    e5l.config = {"excluded_apps": set()}
+    e5l._app_cache.clear()
+    e5l._layout_code = lambda: "en"
+    orig_pass = engine.SwitchEngine._pass
+    engine.SwitchEngine._pass = staticmethod(lambda n, m, l: 0)
+    try:
+        for ch in "Pri":
+            kb = KBDLLHOOKSTRUCT()
+            kb.vkCode = 0xE7
+            kb.scanCode = ord(ch)
+            kb.flags = 0x10
+            e5l._on_key(0, WM_KEYDOWN, ctypes.pointer(kb))
+    finally:
+        engine.SwitchEngine._pass = orig_pass
+    assert e5l._typed_after_word > 0, "печатаем без пробела"
+    assert e5l._switch_last_word_layout() is True, "хоткей после печати без пробела"
+    assert ("Pri", "Зкш", None, None, "count", 3, "") in rec_replace.events
+
     # 6. Съедание терминатора: keydown пробела с исправлением -> return 1
     e6, _ = make_engine(rec_replace, rec_layout)
     # исключения фиксируем моком: тест не должен зависеть от того, какое

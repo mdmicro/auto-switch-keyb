@@ -195,7 +195,11 @@ class SwitchEngine:
         self.log = logger
         self.dicts = WordDicts()
         self.enabled = True
-        self.word = []                      # символы текущего слова
+        # символы текущего слова в ТОМ регистре, как их набрал пользователь.
+        # Регистр нужен ручной смене раскладки по хоткею: она перепечатывает
+        # слово через apply_case() и должна сохранить заглавную первую букву.
+        # Словари сами делают .lower(), поэтому на решение это не влияет.
+        self.word = []
         self.layout = self._layout_code()
         self.intent = self.layout           # эту раскладку выбрал сам пользователь
         self._hkl = None                    # HKL фокусного окна (для ToUnicodeEx)
@@ -204,6 +208,12 @@ class SwitchEngine:
         # (набранное, исправленное, раскладка_набора, раскладка_результата,
         #  терминатор_vk, терминатор_char, хвост)
         self._last_applied = None
+        # было ли отменяемое действие сменой раскладки НЕзаконченного слова
+        # (после отката надо вернуть его символы в активный буфер хука)
+        self._applied_active_word = False
+        # слово в буфере уже переведено хоткеем: его НЕЛЬЗЯ автоисправить
+        # на терминаторе (зеркало "зкште" иначе тут же станет "print")
+        self._manual_word = False
         # последнее набранное слово (для ручной смены раскладки слова):
         # текст слова, каким он ушёл на экран, и что на экране сразу за ним
         # (пробел/пунктуация, которыми слово закончили: эти клавиши не
@@ -370,6 +380,7 @@ class SwitchEngine:
         app = self._foreground_app()
         if app in excluded:
             self.word = []
+            self._manual_word = False
             # в исключаемом приложении ручная смена раскладки тоже не нужна:
             # слова, набранные до входа в него, уже не «последние на экране»
             self._last_word = None
@@ -452,9 +463,17 @@ class SwitchEngine:
             return None
         word = "".join(self.word)
         self.word = []
+        manual = self._manual_word
+        self._manual_word = False
         # слово ушло на экран: оно и есть «последнее набранное» для ручной
         # смены раскладки
         self._record_last_word(word, terminator_vk, terminator_char)
+        if manual:
+            # пользователь сам перепечатал это слово хоткеем; автофикс не
+            # должен тут же откатить его (зкште -> print)
+            if self.config.get("debug"):
+                self._fix_logs.put(f"слово {word!r} переведено вручную: автофикс пропущен")
+            return None
         if len(word) < MIN_WORD_LEN:
             return None
         if lang_of_chars(word) is None:
@@ -546,6 +565,8 @@ class SwitchEngine:
         visible_tail = (tail if tail is not None else "") + (term_char or "")
         self._last_applied = (word, fixed, typed_layout, layout,
                               term_vk, term_char, visible_tail)
+        self._applied_active_word = False
+        self._manual_word = False
         self._typed_since_fix = 0
         # на экране теперь лежит исправленное слово: оно и есть «последнее»,
         # за ним хвост и печатный терминатор (Enter/Tab — граница строки,
@@ -568,8 +589,15 @@ class SwitchEngine:
         словарей не касаемся: пользователь просит руками, слово может быть
         и словарным (он сам решает, что набрал).
 
-        Условия: слово закончено (пробел/Enter/пунктуация — как при
-        автоисправлении) и после него ничего не печатали и не стирали.
+        Слово может быть КАК УГОДНО закончено: пробелом/пунктуацией,
+        без пробела (каретка прямо после слова) или вообще наполовину
+        набрано — пользователь в любой момент видит, что раскладка не та,
+        и жмёт хоткей. Источник в таком порядке:
+          1) активный буфер хука `self.word` (печатаемое сейчас слово,
+             в том числе часть слова и слово без пробела);
+          2) последнее ЗАКОНЧЕНное слово `_last_word`, если после него
+             ничего не печатали;
+          3) слово из текста перед кареткой (UIA), когда буфер пуст.
 
         СТИРАТЬ НУЖНО «слово + ХВОСТ» — то, что лежит на экране сразу за
         словом: пробел/запятая, которой слово закончили (эти клавиши не
@@ -585,23 +613,37 @@ class SwitchEngine:
         Отмена — той же Ctrl+Z: смена раскладки запоминается как
         «последнее применённое действие».
         """
-        word = self._last_word
-        tail = self._last_word_tail
-        if word is None:
-            got = self._word_at_caret()
-            if got:
-                word, tail = got
+        active_word = False
+        if self.word:
+            # слово ещё печатается: хотим перевести именно его,
+            # а не предыдущее законченное слово из _last_word
+            word = "".join(self.word)
+            tail = ""                   # каретка прямо за словом, хвоста нет
+            active_word = True
+        else:
+            word = self._last_word
+            tail = self._last_word_tail
+            if word is None:
+                got = self._word_at_caret()
+                if got:
+                    word, tail = got
+                    active_word = True
         if not word:
             if self.config.get("debug"):
                 self._fix_logs.put("смена раскладки: нет последнего слова")
             return False
-        if self._typed_after_word:
+        # «после слова печатали» — запрет только для ЗАКОНЧЕНного слова:
+        # набираемое сейчас слово меняем в любой момент (и после 1 буквы)
+        if not active_word and self._typed_after_word:
             if self.config.get("debug"):
                 self._fix_logs.put("смена раскладки: после слова печатали")
             return False
         lang = lang_of_chars(word)
         if lang is None:
             return False
+        # convert() сам приводит слово к нижнему регистру, а apply_case()
+        # переносит на зеркало исходный регистр: заглавная первая буква
+        # остаётся заглавной ("Print" -> "Зкште", "PRINT" -> "ЗКШТЕ").
         mirror = apply_case(word, convert(word, lang))
         if not mirror:
             return False
@@ -635,9 +677,17 @@ class SwitchEngine:
         self._set_layout(mirror_lang)
         self._last_word = mirror
         self._last_word_tail = tail
+        if active_word:
+            # на экране лежит перепечатанное слово, каретка за ним; дальше
+            # пользователь может продолжить набирать — буфер должен вести
+            # уже новое слово, иначе следующий хоткей возьмёт старое
+            self.word = list(mirror)
+            # и это слово больше не должно попасть под автоисправление
+            self._manual_word = True
         self._typed_after_word = 0
         # результат доступен для отмены горячей клавишей (Ctrl+Z)
         self._last_applied = (word, mirror, lang, mirror_lang, None, None, tail)
+        self._applied_active_word = active_word
         self._typed_since_fix = 0
         self.stats["fixes"] += 1
         self._fix_logs.put(f"раскладка слова: {word!r} -> {mirror!r} ({mirror_lang})")
@@ -718,6 +768,7 @@ class SwitchEngine:
         if not act or self._typed_since_fix:
             return False
         word, fixed, typed_layout, _fixed_layout, term_vk, term_char, tail = act
+        active_word = self._applied_active_word
         if term_vk is not None:
             return False
         # отмена тоже вызывается хоткеем с зажатыми модификаторами.
@@ -730,10 +781,16 @@ class SwitchEngine:
             self.layout = typed_layout
             self.intent = typed_layout
         self._last_applied = None
+        self._applied_active_word = False
         self._typed_since_fix = 0
         # на экране снова набранное слово: оно и есть «последнее»
         self._last_word = word
         self._last_word_tail = tail
+        if active_word:
+            # откат смены раскладки НЕзаконченного слова: вернуть его в буфер,
+            # иначе продолжение набора попадёт в старое (переведённое) слово
+            self.word = list(word)
+            self._manual_word = True
         self._typed_after_word = 0
         self._fix_logs.put(f"отменено исправление: {fixed!r} -> {word!r}")
         return True
@@ -829,7 +886,11 @@ class SwitchEngine:
                         self._apply_fix(action)
                         return 1
                 elif lang_of_chars(ch) is not None:
-                    self.word.append(ch.lower())
+                    # НЕ приводим к нижнему регистру: при принудительной
+                    # транслитерации хоткеем apply_case() переносит регистр
+                    # исходного слова на зеркало ("Print" -> "Зкште",
+                    # "PRINT" -> "ЗКШТЕ"). Decide/словари сами делают lower().
+                    self.word.append(ch)
                 elif ch in WORD_INNER:
                     self.word.append(ch)
                 else:
@@ -841,6 +902,7 @@ class SwitchEngine:
                 "ошибка в хуке:\n" + traceback.format_exc()
             )
             self.word = []
+            self._manual_word = False
         return self._pass(ncode, msg, lparam)
 
     @staticmethod

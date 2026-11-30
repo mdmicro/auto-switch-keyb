@@ -215,6 +215,39 @@ def run_suite(cls):
     case("%s  hotkey on word w/o comma-space tail" % tag,
          "world ", [(sw_mods, sw_vk)], "цщкдв ", "ru")
 
+    # 7. Принудительная транслитерация сохраняет регистр первой буквы
+    fixer.switch_layout("en")
+    pump(0.5)
+    case("%s  hotkey keeps case: Print -> Зкште" % tag,
+         "Print ", [(sw_mods, sw_vk)], "Зкште ", "ru")
+
+    fixer.switch_layout("en")
+    pump(0.5)
+    case("%s  hotkey keeps case: PRINT -> ЗКШТЕ" % tag,
+         "PRINT ", [(sw_mods, sw_vk)], "ЗКШТЕ ", "ru")
+
+    fixer.switch_layout("ru")
+    pump(0.5)
+    case("%s  hotkey keeps case: ПРИВЕТ -> GHBDTN" % tag,
+         "ПРИВЕТ ", [(sw_mods, sw_vk)], "GHBDTN ", "en")
+
+    # 8. Хоткей без пробела и на части слова: слово ещё печатается
+    fixer.switch_layout("en")
+    pump(0.5)
+    case("%s  hotkey without space: Print -> Зкште" % tag,
+         "Print", [(sw_mods, sw_vk)], "Зкште", "ru")
+
+    fixer.switch_layout("en")
+    pump(0.5)
+    case("%s  hotkey on partial word: pri -> зкш" % tag,
+         "pri", [(sw_mods, sw_vk)], "зкш", "ru")
+
+    # 9. Пробел после ручного перевода не должен автоисправить слово назад
+    fixer.switch_layout("en")
+    pump(0.5)
+    case("%s  mid-word hotkey + space: print -> зкште " % tag,
+         "print", [(sw_mods, sw_vk), ([], 0x20)], "зкште ", "ru")
+
 
 def main():
     global CONFIG
